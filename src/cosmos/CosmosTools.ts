@@ -141,9 +141,10 @@ export class CosmosTools implements EdgeCurrencyTools {
   isValidAddress(address: string): boolean {
     try {
       const pubkey = fromBech32(address)
-      if (pubkey.prefix === this.networkInfo.bech32AddressPrefix) {
-        return true
-      }
+      const matchingChain = chains.find(
+        chain => chain.bech32_prefix === pubkey.prefix
+      )
+      if (matchingChain != null) return true
     } catch (e) {}
     return false
   }
