@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- changed: (Zcash/Piratechain) Enforce 24 word seed length for imports
 - fixed: Cosmos token balance query
 
 ## 3.1.1 (2024-02-14)
