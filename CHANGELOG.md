@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- added: Cosmos IBC transaction support
 - added: (PLS) Integrate new v2 API for Pulsechain as a pulsechain-scan adapter
 - added: (Tron) Add energy penalties to fee calculation
 - fixed: (PLS) update evmscan adapter servers for Pulsechain to fix transaction history queries
