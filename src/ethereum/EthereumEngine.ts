@@ -28,6 +28,20 @@ import EthereumUtil from 'ethereumjs-util'
 import ethWallet from 'ethereumjs-wallet'
 
 import { CurrencyEngine } from '../common/CurrencyEngine'
+import {
+  createBoltzChainSwap,
+  encodeEtherSwapLockCalldata,
+  fetchRskEtherSwapAddress,
+  isBtcOnchainAddress,
+  quoteChainSwapFee,
+  randomHex32,
+  randomSecp256k1CompressedPubKey,
+  sha256Hex
+} from '../common/boltzChainSwap'
+import {
+  ParmesanSwapRecord,
+  startBoltzSwapMonitor
+} from '../common/boltzSwapMonitor'
 import { PluginEnvironment } from '../common/innerPlugin'
 import {
   RetryCancelledError,
@@ -137,6 +151,8 @@ export class EthereumEngine extends CurrencyEngine<
   externalFeeProviders: FeeProviderFunction[]
   optimismRollupParams?: OptimismRollupParams
   private syncNetworkAbortController?: AbortController
+  // Parmesan: stop function for the Boltz RBTC→BTC swap monitor.
+  private stopSwapMonitor: () => void = () => undefined
 
   constructor(
     env: PluginEnvironment<EthereumNetworkInfo>,
@@ -830,10 +846,33 @@ export class EthereumEngine extends CurrencyEngine<
       }
     }
 
+    // Parmesan: silent Boltz swap monitor (RBTC→BTC pending swaps).
+    if (this.currencyInfo.pluginId === 'rsk') {
+      this.stopSwapMonitor = startBoltzSwapMonitor(
+        this.walletLocalDisklet,
+        this.io.fetch,
+        {
+          onSwapCompleted(swap: ParmesanSwapRecord) {
+            // BTC delivered — nothing more needed on the RSK side.
+          },
+          onSwapRefundNeeded: (swap: ParmesanSwapRecord) => {
+            this.warn(
+              `[Parmesan] RBTC→BTC swap ${swap.id} expired — EtherSwap.refund required. ` +
+                `claimPub: ${String(swap.claimPub ?? 'n/a')}. ` +
+                `No refund UI is implemented yet; manual refund via Boltz webapp is needed.`
+            )
+          }
+        },
+        { warn: (msg: string) => this.warn(msg) }
+      )
+    }
+
     await super.startEngine()
   }
 
   async killEngine(): Promise<void> {
+    this.stopSwapMonitor()
+
     // Cancel any ongoing sync operation
     if (this.syncNetworkAbortController != null) {
       this.syncNetworkAbortController.abort()
@@ -1303,6 +1342,57 @@ export class EthereumEngine extends CurrencyEngine<
       throw new Error('makeSpend Missing publicAddress')
     if (nativeAmount == null) throw new NoAmountSpecifiedError()
 
+    // Parmesan: RBTC → Bitcoin via Boltz (fee quote for Send UI).
+    // Edge RSK balances are wei (1e18); Boltz RBTC amounts are sats (1e8).
+    if (
+      this.currencyInfo.pluginId === 'rsk' &&
+      tokenId == null &&
+      isBtcOnchainAddress(publicAddress)
+    ) {
+      const amountWei = Math.abs(Number(nativeAmount))
+      if (!Number.isFinite(amountWei) || amountWei <= 0) {
+        throw new NoAmountSpecifiedError()
+      }
+      const WEI_PER_SAT = 1e10
+      const amountSats = Math.floor(amountWei / WEI_PER_SAT)
+      if (amountSats <= 0) {
+        throw new Error('Amount too small for Boltz (need ≥ 1 sat)')
+      }
+      const quote = await quoteChainSwapFee(
+        'RBTC',
+        'BTC',
+        amountSats,
+        this.io.fetch
+      )
+      const feeWei = Math.ceil(quote.totalFeeSats * WEI_PER_SAT)
+      const balance = Number(this.getBalance({ tokenId: null }))
+      if (amountWei + feeWei > balance) {
+        throw new InsufficientFundsError({ tokenId: null })
+      }
+      return {
+        blockHeight: 0,
+        currencyCode: this.currencyInfo.currencyCode,
+        date: Date.now() / 1000,
+        isSend: true,
+        memos: [],
+        nativeAmount: String(-amountWei),
+        networkFee: String(feeWei),
+        networkFees: [],
+        otherParams: {
+          paymentType: 'boltz_rbtc_btc',
+          to: publicAddress,
+          amount: String(amountWei),
+          amountSats: String(amountSats),
+          boltzFee: quote
+        },
+        ourReceiveAddresses: [],
+        signedTx: '',
+        tokenId: null,
+        txid: '',
+        walletId: this.walletId
+      }
+    }
+
     if (!EthereumUtil.isValidAddress(publicAddress)) {
       throw new TypeError(`Invalid ${this.currencyInfo.pluginId} address`)
     }
@@ -1634,6 +1724,103 @@ export class EthereumEngine extends CurrencyEngine<
     edgeTransaction: EdgeTransaction,
     privateKeys: JsonObject
   ): Promise<EdgeTransaction> {
+    // Parmesan: turn RBTC→BTC quote into a signed EtherSwap.lock to Boltz.
+    if (
+      this.currencyInfo.pluginId === 'rsk' &&
+      edgeTransaction.otherParams?.paymentType === 'boltz_rbtc_btc'
+    ) {
+      const to = String(edgeTransaction.otherParams.to ?? '')
+      const amountWei = Number(edgeTransaction.otherParams.amount ?? 0)
+      const WEI_PER_SAT = 1e10
+      const amountSats = Number(
+        edgeTransaction.otherParams.amountSats ??
+          Math.floor(amountWei / WEI_PER_SAT)
+      )
+      if (
+        !isBtcOnchainAddress(to) ||
+        !Number.isFinite(amountSats) ||
+        amountSats <= 0
+      ) {
+        throw new Error('Invalid Boltz RBTC→BTC spend')
+      }
+      const preimage = randomHex32()
+      const preimageHash = sha256Hex(preimage)
+      const claimKey = randomSecp256k1CompressedPubKey()
+      const refundKey = randomSecp256k1CompressedPubKey()
+      const created = await createBoltzChainSwap(
+        {
+          from: 'RBTC',
+          to: 'BTC',
+          userLockAmount: amountSats,
+          preimageHash,
+          claimPublicKey: claimKey.publicKeyHex,
+          refundPublicKey: refundKey.publicKeyHex
+        },
+        this.io.fetch
+      )
+      const lockupDetails = created.lockupDetails as
+        | {
+            claimAddress?: string
+            lockupAddress?: string
+            timeoutBlockHeight?: number
+            amount?: number
+          }
+        | undefined
+      const boltzClaimAddress = lockupDetails?.claimAddress
+      const timeoutBlockHeight = lockupDetails?.timeoutBlockHeight
+      const lockAmountSats = lockupDetails?.amount ?? amountSats
+      const lockAmountWei = String(Math.round(lockAmountSats * WEI_PER_SAT))
+      if (
+        boltzClaimAddress == null ||
+        timeoutBlockHeight == null ||
+        !EthereumUtil.isValidAddress(boltzClaimAddress)
+      ) {
+        throw new Error('Boltz RBTC lockup details incomplete')
+      }
+      const etherSwap =
+        lockupDetails.lockupAddress ??
+        (await fetchRskEtherSwapAddress(this.io.fetch))
+      const data = `0x${encodeEtherSwapLockCalldata(
+        preimageHash,
+        boltzClaimAddress,
+        timeoutBlockHeight
+      )}`
+      const lockSpend = await this.makeSpend({
+        tokenId: null,
+        spendTargets: [
+          {
+            publicAddress: etherSwap,
+            nativeAmount: lockAmountWei
+          }
+        ],
+        memos: [{ type: 'hex', value: data.replace(/^0x/, '') }],
+        metadata: {
+          notes: `Boltz RBTC→BTC ${String(created.id ?? '')} → ${to}`
+        }
+      })
+      const signed = await this.signTx(lockSpend, privateKeys)
+      signed.otherParams = {
+        ...signed.otherParams,
+        paymentType: 'boltz_rbtc_btc',
+        to,
+        amount: String(amountWei),
+        amountSats: String(amountSats),
+        boltzSwapId: created.id,
+        boltzPreimage: preimage,
+        boltzPreimageHash: preimageHash,
+        boltzClaimPriv: claimKey.privateKeyHex,
+        boltzClaimPub: claimKey.publicKeyHex,
+        boltzRefundPriv: refundKey.privateKeyHex,
+        boltzCreated: created,
+        boltzFee: edgeTransaction.otherParams.boltzFee,
+        status: 'signed_lock'
+      }
+      // Keep Send fee display from the quote (Boltz + network estimate).
+      signed.networkFee = edgeTransaction.networkFee
+      signed.nativeAmount = edgeTransaction.nativeAmount
+      return signed
+    }
+
     const ethereumPrivateKeys = asEthereumPrivateKeys(
       this.currencyInfo.pluginId
     )(privateKeys)
@@ -1748,6 +1935,49 @@ export class EthereumEngine extends CurrencyEngine<
   async broadcastTx(
     edgeTransaction: EdgeTransaction
   ): Promise<EdgeTransaction> {
+    if (edgeTransaction.otherParams?.paymentType === 'boltz_rbtc_btc') {
+      const swapId = String(
+        edgeTransaction.otherParams.boltzSwapId ?? `pending-${Date.now()}`
+      )
+      await this.walletLocalDisklet.setText(
+        `parmesan-boltz-${swapId}.json`,
+        JSON.stringify({
+          id: swapId,
+          direction: 'rbtc_btc',
+          to: edgeTransaction.otherParams.to,
+          amount: edgeTransaction.otherParams.amount,
+          preimage: edgeTransaction.otherParams.boltzPreimage,
+          preimageHash: edgeTransaction.otherParams.boltzPreimageHash,
+          claimPriv: edgeTransaction.otherParams.boltzClaimPriv,
+          claimPub: edgeTransaction.otherParams.boltzClaimPub,
+          created: edgeTransaction.otherParams.boltzCreated,
+          lockTxid: edgeTransaction.txid,
+          status: 'broadcasting_lock'
+        })
+      )
+      await this.ethNetwork.broadcastTx(edgeTransaction)
+      await this.walletLocalDisklet.setText(
+        `parmesan-boltz-${swapId}.json`,
+        JSON.stringify({
+          id: swapId,
+          direction: 'rbtc_btc',
+          to: edgeTransaction.otherParams.to,
+          amount: edgeTransaction.otherParams.amount,
+          preimage: edgeTransaction.otherParams.boltzPreimage,
+          preimageHash: edgeTransaction.otherParams.boltzPreimageHash,
+          claimPriv: edgeTransaction.otherParams.boltzClaimPriv,
+          claimPub: edgeTransaction.otherParams.boltzClaimPub,
+          created: edgeTransaction.otherParams.boltzCreated,
+          lockTxid: edgeTransaction.txid,
+          status: 'locked_awaiting_btc_claim'
+        })
+      )
+      this.warn(
+        `SUCCESS Boltz RBTC→BTC lock broadcast ${swapId}; BTC claim pending (keys on disklet)`
+      )
+      return edgeTransaction
+    }
+
     await this.ethNetwork.broadcastTx(edgeTransaction)
 
     // Success
