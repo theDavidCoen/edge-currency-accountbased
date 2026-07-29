@@ -63,7 +63,8 @@ const networkInfo: EthereumNetworkInfo = {
     {
       type: 'evmscan',
       gastrackerSupport: false,
-      servers: ['https://blockscout.com/rsk/mainnet']
+      // Old blockscout.com/rsk/mainnet redirects and can stall sync at ~50%.
+      servers: ['https://rootstock.blockscout.com']
     }
   ],
   uriNetworks: ['rsk', 'rbtc'],
