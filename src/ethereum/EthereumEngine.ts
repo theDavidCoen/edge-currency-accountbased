@@ -1799,13 +1799,14 @@ export class EthereumEngine extends CurrencyEngine<
         }
       })
       const signed = await this.signTx(lockSpend, privateKeys)
+      const swapId = String(created.id ?? '')
       signed.otherParams = {
         ...signed.otherParams,
         paymentType: 'boltz_rbtc_btc',
         to,
         amount: String(amountWei),
         amountSats: String(amountSats),
-        boltzSwapId: created.id,
+        boltzSwapId: swapId,
         boltzPreimage: preimage,
         boltzPreimageHash: preimageHash,
         boltzClaimPriv: claimKey.privateKeyHex,
@@ -1814,6 +1815,12 @@ export class EthereumEngine extends CurrencyEngine<
         boltzCreated: created,
         boltzFee: edgeTransaction.otherParams.boltzFee,
         status: 'signed_lock'
+      }
+      // Ensure swap ID is always persisted in metadata notes so it is
+      // visible and copyable in Transaction Details.
+      signed.metadata = {
+        ...(signed.metadata ?? {}),
+        notes: `Boltz RBTC→BTC swap ID: ${swapId} → ${to}`
       }
       // Keep Send fee display from the quote (Boltz + network estimate).
       signed.networkFee = edgeTransaction.networkFee
