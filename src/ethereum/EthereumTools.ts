@@ -173,6 +173,22 @@ export class EthereumTools implements EdgeCurrencyTools {
     currencyCode?: string,
     customTokens?: EdgeMetaToken[]
   ): Promise<EdgeParsedUri> {
+    // Parmesan: Rootstock can parse Bitcoin onchain addresses for Boltz RBTC→BTC.
+    if (this.currencyInfo.pluginId === 'rsk') {
+      const trimmed = uri.trim()
+      const bare =
+        /^(?:bitcoin:)?((?:bc1|tb1|bcrt1)[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{39,87}|[13][a-km-zA-HJ-NP-Z1-9]{25,34})(?:\?.*)?$/i.exec(
+          trimmed
+        )
+      if (bare != null) {
+        return {
+          publicAddress: bare[1],
+          currencyCode: currencyCode ?? this.currencyInfo.currencyCode,
+          metadata: { notes: 'boltz_rbtc_btc' }
+        }
+      }
+    }
+
     const networks: { [uriNetwork: string]: boolean } = {}
     this.networkInfo.uriNetworks.forEach(network => {
       networks[network] = true
